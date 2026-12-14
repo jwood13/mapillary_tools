@@ -18,6 +18,8 @@ import tempfile
 import typing as T
 from pathlib import Path
 
+from . import gopro360
+
 LOG = logging.getLogger(__name__)
 _MAX_STDERR_LENGTH = 2048
 
@@ -201,6 +203,7 @@ class FFMPEG:
         sample_interval: float,
         stream_specifier: int | str = "v",
         sample_aspect_ratio: str | None = None,
+        gopro_eac_streams: T.Sequence[Stream] | None = None,
     ) -> None:
         """
         Extract frames from video at regular time intervals using fps filter.
@@ -214,6 +217,10 @@ class FFMPEG:
                               See https://ffmpeg.org/ffmpeg.html#Stream-specifiers-1
             sample_aspect_ratio: The sample aspect ratio of the stream, as ffprobe
                                  reports it (e.g. "4:3"). See _scale_to_square_pixels
+            gopro_eac_streams: The two EAC tracks of a GoPro .360 video
+                               (Probe.probe_gopro_eac_streams), which are stitched
+                               into equirectangular frames. The frames are still
+                               named after stream_specifier
 
         Raises:
             FFmpegNotFoundError: If ffmpeg binary is not found
@@ -222,8 +229,18 @@ class FFMPEG:
         self._validate_stream_specifier(stream_specifier)
 
         sample_prefix = sample_dir.joinpath(video_path.stem)
-        stream_selector = ["-map", f"0:{stream_specifier}"]
         output_template = f"{sample_prefix}_{stream_specifier}_%06d{self.FRAME_EXT}"
+
+        if gopro_eac_streams is not None:
+            self._extract_gopro_eac_frames(
+                video_path,
+                gopro_eac_streams,
+                f"fps=1/{sample_interval}",
+                output_template,
+            )
+            return
+
+        stream_selector = ["-map", f"0:{stream_specifier}"]
 
         cmd: list[str] = [
             # Global options should be specified first
@@ -309,6 +326,7 @@ class FFMPEG:
         frame_indices: set[int],
         stream_specifier: int | str = "v",
         sample_aspect_ratio: str | None = None,
+        gopro_eac_streams: T.Sequence[Stream] | None = None,
     ) -> None:
         """
         Extract specific frames from video by frame number using select filter.
@@ -325,6 +343,9 @@ class FFMPEG:
                               See https://ffmpeg.org/ffmpeg.html#Stream-specifiers-1
             sample_aspect_ratio: The sample aspect ratio of the stream, as ffprobe
                                  reports it (e.g. "4:3"). See _scale_to_square_pixels
+            gopro_eac_streams: The two EAC tracks of a GoPro .360 video, which
+                               are stitched into equirectangular frames. See
+                               extract_frames_by_interval
 
         Raises:
             FFmpegNotFoundError: If ffmpeg binary is not found
@@ -345,6 +366,16 @@ class FFMPEG:
         output_template = f"{sample_prefix}_{stream_specifier}_%06d{self.FRAME_EXT}"
 
         eqs = self.generate_binary_search(frame_indices)
+
+        if gopro_eac_streams is not None:
+            self._extract_gopro_eac_frames(
+                video_path,
+                gopro_eac_streams,
+                f"select={eqs}",
+                output_template,
+                num_frames=len(frame_indices),
+            )
+            return
 
         # https://github.com/mapillary/mapillary_tools/issues/503
         if sys.platform in ["win32"]:
@@ -494,6 +525,70 @@ class FFMPEG:
             if result is not None:
                 stream_specifier, frame_idx = result
                 yield (stream_specifier, frame_idx, sample_path)
+
+    def _extract_gopro_eac_frames(
+        self,
+        video_path: Path,
+        eac_streams: T.Sequence[Stream],
+        pre_filter: str,
+        output_template: str,
+        num_frames: int | None = None,
+    ) -> None:
+        """
+        Extract the frames that pre_filter selects from both EAC tracks of a
+        GoPro .360 video, stitched into equirectangular images marked with
+        GPano XMP
+        """
+        stream_a, stream_b = eac_streams
+        width, height = int(stream_a["width"]), int(stream_a["height"])
+        graph = gopro360.stitch_filter_graph(
+            stream_a["index"], stream_b["index"], width, height, pre_filter
+        )
+
+        # A file, as the select filter of extract_specified_frames can be long
+        # (see the Windows command line limit there)
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".txt", delete=False
+        ) as graph_file:
+            graph_file.write(graph)
+        try:
+            cmd: list[str] = [
+                *["-hide_banner"],
+                *["-i", str(video_path)],
+                *self._read_filter_complex_from_file_args(graph_file.name),
+                *["-map", "[equirect]"],
+                *self._passthrough_fps_args(),
+                *(["-frames:v", str(num_frames)] if num_frames is not None else []),
+                *["-qscale:v", "2"],
+                output_template,
+            ]
+            self.run_ffmpeg_non_interactive(cmd)
+        finally:
+            try:
+                os.remove(graph_file.name)
+            except FileNotFoundError:
+                pass
+
+        ew, eh = gopro360.equirect_size(height)
+        sample_dir = Path(output_template).parent
+        prefix = Path(output_template).name.split("%")[0]
+        for sample_path in sample_dir.iterdir():
+            if (
+                sample_path.name.startswith(prefix)
+                and sample_path.suffix == self.FRAME_EXT
+            ):
+                gopro360.add_gpano_xmp(sample_path, ew, eh)
+
+    def _read_filter_complex_from_file_args(self, filter_path: str) -> list[str]:
+        """
+        Arguments that apply a filter_complex graph read from a file.
+
+        ffmpeg 9.0 removed -filter_complex_script, so newer binaries get the
+        -/opt syntax that replaced it in 7.1.
+        """
+        if self._supports(_READ_OPTION_FROM_FILE_MIN_VERSION):
+            return ["-/filter_complex", filter_path]
+        return ["-filter_complex_script", filter_path]
 
     @classmethod
     def _scale_to_square_pixels(cls, sample_aspect_ratio: str | None) -> list[str]:
@@ -772,6 +867,19 @@ class Probe:
         if not video_streams:
             return None
         return video_streams[0]
+
+    def probe_gopro_eac_streams(self) -> tuple[Stream, Stream] | None:
+        """
+        The two EAC tracks of a GoPro MAX / MAX2 .360 video, in stream order,
+        or None for any other video. Each holds three faces of the cube, so
+        sampling one alone leaves out the rest of the sphere.
+        """
+        video_streams = sorted(
+            self.probe_video_streams(), key=lambda s: s.get("index", 0)
+        )
+        if not gopro360.is_eac_pair(video_streams):
+            return None
+        return video_streams[0], video_streams[1]
 
     @classmethod
     def extract_stream_creation_time(cls, stream: Stream) -> datetime.datetime | None:

@@ -46,6 +46,13 @@ class Command:
             required=False,
         )
         group.add_argument(
+            "--video_gopro_360",
+            help="How to sample GoPro MAX / MAX2 .360 videos, whose sphere is split over two video tracks: stitch them into full equirectangular frames, or sample only the first track (the left, front and right faces) as earlier versions did. [default: %(default)s]",
+            choices=["stitch", "first_stream"],
+            default="stitch",
+            required=False,
+        )
+        group.add_argument(
             "--skip_subfolders",
             help="Skip all subfolders and import only the images in the given directory path.",
             action="store_true",

@@ -52,6 +52,13 @@ from .serializer.description import build_capture_time, parse_capture_time
 
 LOG = logging.getLogger(__name__)
 
+# How the two EAC tracks of a GoPro MAX / MAX2 .360 video are sampled: stitched
+# into equirectangular frames, or only the first track (left, front and right
+# faces), as before
+GOPRO_360_STITCH = "stitch"
+GOPRO_360_FIRST_STREAM = "first_stream"
+GOPRO_360_MODES = (GOPRO_360_STITCH, GOPRO_360_FIRST_STREAM)
+
 
 # ISO 8601 date and time, with a "T" or a space between them, optional seconds
 # and fraction of any length, and a UTC offset ("Z", "+hh", "+hhmm" or
@@ -339,8 +346,14 @@ def sample_video(
     video_geotag_source: list[str] | None = None,
     interpolation_offset_time: float = 0.0,
     interpolation_use_gpx_start_time: bool = False,
+    video_gopro_360: str = GOPRO_360_STITCH,
 ) -> None:
     video_dir, video_list = _normalize_path(video_import_path, skip_subfolders)
+
+    if video_gopro_360 not in GOPRO_360_MODES:
+        raise exceptions.MapillaryBadParameterError(
+            f"Expect video_gopro_360 to be one of {GOPRO_360_MODES} but got {video_gopro_360}"
+        )
 
     if not xor(0 <= video_sample_distance, 0 < video_sample_interval):
         raise exceptions.MapillaryBadParameterError(
@@ -435,6 +448,7 @@ def sample_video(
                     geotag_options=geotag_options,
                     duration_ratio=video_duration_ratio,
                     sample_sources=sample_sources,
+                    gopro_360=video_gopro_360,
                 )
             else:
                 assert 0 < video_sample_interval, (
@@ -450,6 +464,7 @@ def sample_video(
                     video_sync=video_sync,
                     sample_sources=sample_sources,
                     single_video=len(video_list) == 1,
+                    gopro_360=video_gopro_360,
                 )
         except ffmpeglib.FFmpegNotFoundError as ex:
             # fatal error
@@ -960,6 +975,32 @@ def _probe_video(ffmpeg: ffmpeglib.FFMPEG, video_path: Path) -> ffmpeglib.Probe:
         raise ex
 
 
+def _gopro_eac_streams(
+    probe: ffmpeglib.Probe, video_path: Path, gopro_360: str
+) -> tuple[ffmpeglib.Stream, ffmpeglib.Stream] | None:
+    """
+    The two EAC tracks of a GoPro .360 video to stitch, or None to sample a
+    single stream as for any other video
+    """
+    eac_streams = probe.probe_gopro_eac_streams()
+    if eac_streams is None:
+        return None
+    if gopro_360 != GOPRO_360_STITCH:
+        LOG.warning(
+            "Sampling only the first of the two 360 tracks of %s (--video_gopro_360 %s)",
+            video_path.name,
+            gopro_360,
+        )
+        return None
+    LOG.info(
+        "Stitching the two %sx%s 360 tracks of %s into equirectangular frames",
+        eac_streams[0].get("width"),
+        eac_streams[0].get("height"),
+        video_path.name,
+    )
+    return eac_streams
+
+
 def _interval_stream_specifier(probe: ffmpeglib.Probe) -> str:
     """
     The video stream to sample by interval: the one with the highest
@@ -990,6 +1031,7 @@ def _sample_single_video_by_interval(
     sample_sources: T.Sequence[SourceOption] | None = None,
     # Whether the video is the only one sampled
     single_video: bool = True,
+    gopro_360: str = GOPRO_360_STITCH,
 ) -> None:
     ffmpeg = ffmpeglib.FFMPEG(constants.FFMPEG_PATH, constants.FFPROBE_PATH)
 
@@ -1069,6 +1111,10 @@ def _sample_single_video_by_interval(
     stream_specifier = _interval_stream_specifier(probe)
     # The stream sampled, whether it is the only one or not
     video_stream = probe.probe_video_with_max_resolution()
+    eac_streams = _gopro_eac_streams(probe, video_path, gopro_360)
+    if eac_streams is not None:
+        # The samples are named, and timed, after the first track
+        stream_specifier = str(eac_streams[0]["index"])
 
     with wip_dir_context(wip_sample_dir(sample_dir), sample_dir) as wip_dir:
         ffmpeg.extract_frames_by_interval(
@@ -1079,6 +1125,8 @@ def _sample_single_video_by_interval(
             sample_aspect_ratio=(
                 video_stream.get("sample_aspect_ratio") if video_stream else None
             ),
+            # Only for .360 videos, so that other videos are extracted as before
+            **({"gopro_eac_streams": eac_streams} if eac_streams is not None else {}),
         )
         frame_samples = ffmpeglib.FFMPEG.sort_selected_samples(
             wip_dir, video_path, selected_stream_specifiers=[stream_specifier]
@@ -1709,6 +1757,7 @@ def _sample_single_video_by_distance(
     duration_ratio: float = 1.0,
     # How the samples are geotagged (see _parse_sample_sources())
     sample_sources: T.Sequence[SourceOption] | None = None,
+    gopro_360: str = GOPRO_360_STITCH,
 ) -> None:
     if geotag_options is None:
         geotag_options = [SourceOption(SourceType.NATIVE)]
@@ -1751,6 +1800,10 @@ def _sample_single_video_by_distance(
         )
 
     LOG.info("Extracting video samples")
+    eac_streams = _gopro_eac_streams(probe, video_path, gopro_360)
+    if eac_streams is not None:
+        # Frames are picked, and named, by the first track
+        video_stream = eac_streams[0]
     video_stream_idx = video_stream["index"]
     moov_parser = mp4_sample_parser.MovieBoxParser.parse_file(video_path)
     video_track_parser = moov_parser.extract_track_at(video_stream_idx)
@@ -1843,6 +1896,7 @@ def _sample_single_video_by_distance(
             frame_indices=set(sorted_sample_indices),
             stream_specifier=str(video_stream_idx),
             sample_aspect_ratio=video_stream.get("sample_aspect_ratio"),
+            **({"gopro_eac_streams": eac_streams} if eac_streams is not None else {}),
         )
 
         frame_samples = ffmpeglib.FFMPEG.sort_selected_samples(
